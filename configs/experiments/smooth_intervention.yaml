@@ -1,3 +1,0 @@
-experiment: smooth_boundary_mass_intervention
-surrogate: differentiable_boundary_tube
-metrics: [top1, hard_boundary_mass, kernel_boundary_mass, ece, low_label_probe]
