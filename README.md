@@ -10,167 +10,93 @@ Shanghai University · *Equal contribution
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](#getting-started)
 [![License](https://img.shields.io/badge/License-MIT-4C7A52?style=for-the-badge)](LICENSE)
 
-[Paper](https://github.com/qqaqq-code/boundary_mass/blob/master/BoundaryMass.pdf) · [Code](https://github.com/qqaqq-code/boundary_mass) · [Introduction](#introduction) · [Getting Started](#getting-started) · [Usage](#usage) · [Results](#results) · [Experiments](docs/EXPERIMENTS.md) · [Citation](#citation)
+[Paper](BoundaryMass.pdf) · [Getting Started](#getting-started) · [Usage](#usage) · [Results](#results) · [Citation](#citation)
 </div>
 
-## 🎉 News
-
-- **[2026-11]** Our paper has been accepted to **NeurIPS 2026**. The paper and code are available below.
-
-## 🔗 Links
-
-- 📜 [Paper](https://github.com/qqaqq-code/boundary_mass/blob/master/BoundaryMass.pdf)
-- 💻 [GitHub](https://github.com/qqaqq-code/boundary_mass)
-
-<a id="introduction"></a>
-## 📖 Introduction
+**BoundaryMass** measures how much probability lies near a linear probe's decision boundary. It helps compare frozen representations that have similar predicted label budgets.
 
 ![BoundaryMass overview](figures/overview.png)
 
-**BoundaryMass** measures feature concentration near the decision boundary of a fitted downstream probe. It connects local geometry to label demand and supports second-stage selection among strong pretrained representations.
-
-- **Geometry:** the pushforward law describes boundary-mass changes through the local boundary-normal direction.
-- **Measurement:** a fitted linear head turns features into signed distances and boundary-tube weights.
-- **Selection:** conventional diagnostics produce a shortlist, and boundary mass compares its remaining local ambiguity.
-
-### How it works
-
-1. Fit feature standardization and a linear probe on the probe-training split.
-2. Compute signed distances on independent diagnostic features while keeping the probe fixed.
-3. Normalize tube membership by tube width and predicted-class balance.
-4. Compare candidates in the conventional top-2 shortlist.
-
-![Boundary-normal pushforward mechanism](figures/mechanism.png)
-
 <a id="getting-started"></a>
-## ✨ Getting Started
+## Getting Started
+
+Run from the repository root with Python 3.10–3.12.
 
 ```bash
-cd boundarymass
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python demo.py
 ```
 
-The demo fits a linear separator to the bundled two-dimensional example and writes a figure to `outputs/figures/`.
-
-For feature extraction and training:
-
-```bash
-conda env create -f environment.yml
-conda activate boundarymass
-```
-
-[Data preparation](docs/DATA.md) covers the datasets, feature extraction, and input formats.
+The [demo](demo.py) fits a logistic probe on the `probe_train` rows of the [example CSV](examples/toy_boundary_features.csv) and scores the `diagnostic` rows. It leaves the test split untouched.
 
 <a id="usage"></a>
-## 🔧 Usage
+## Usage
 
-### Estimate boundary mass
+### Score frozen features
 
-For standardized diagnostic features `Z`, a fitted binary head `(w, b)`, and a positive tube width `epsilon`:
+Pass two feature matrices with the same number of columns and one label per training row. [`score_features`](utils/probe.py) fits both standardization and the probe on the training split. The default tube half-width is `max(0.05, quantile(abs(distance), 0.2))`.
+
+```python
+from utils.probe import score_features
+
+scores = score_features(X_train, y_train, X_diag)
+print(scores["hard_predicted"], scores["kernel_predicted"])
+```
+
+For a fixed binary head, use the signed distances directly. The features must be in the coordinate system of the fitted head.
 
 ```python
 import numpy as np
 from utils.boundary import estimate_boundary_mass
 
-signed_distance = (Z @ w + b) / np.linalg.norm(w)
-psi_hat = estimate_boundary_mass(signed_distance, epsilon)
-psi_kernel = estimate_boundary_mass(signed_distance, epsilon, kernel="gaussian")
+distances = (Z @ w + b) / np.linalg.norm(w)
+hard = estimate_boundary_mass(distances, epsilon=0.1)
+gaussian = estimate_boundary_mass(distances, epsilon=0.1, kernel="gaussian")
 ```
 
-Use a fitted head with a positive normal norm and diagnostic samples covering both predicted classes. Binary scoring costs **O(Nd)**; C-class OvR scoring costs **O(NCd)**. Both estimates use the two-sided boundary coefficient and predicted-class balance. The [experiment guide](docs/EXPERIMENTS.md#boundary-mass-estimation) describes kernel and tube estimation, class normalization, and label-budget experiments.
+Both estimates divide by the smaller predicted-class fraction `beta`. With half-width `epsilon`, the hard estimate counts the fraction inside the tube and divides by `epsilon * beta`. The Gaussian estimate divides twice the estimated density at zero by `beta`. Both predicted classes must occur.
 
-### Synthetic geometry
+### Select a backbone
 
-```bash
-python run.py pushforward -- --n-samples 5000 --orientation-points 5
-python run.py sample_complexity
+The paper's binary shortlist rule uses `kernel_label`, the Gaussian density at zero divided by the smaller **observed** class fraction. Supply diagnostic labels to compute it. Use the same task and candidate order for features and predicted budgets.
+
+```python
+from utils.probe import score_features, select_backbone
+
+scores = [
+    score_features(train, y_train, diag, y_diag)["kernel_label"]
+    for train, diag in feature_pairs
+]
+index = select_backbone(predicted_budgets, scores)
 ```
 
-### Backbone selection
+The returned index picks the smaller boundary score among the two lowest predicted budgets. Budget predictions come from the caller's conventional diagnostics.
 
-After feature preparation, use a shared output directory for dependent experiments:
+### Multiclass probes and training
 
-```bash
-python run.py backbone_selection --output-dir outputs/selection
-python run.py transferability --output-dir outputs/selection
-python run.py tiny_imagenet --output-dir outputs/selection
-python run.py near_tie_selection --output-dir outputs/selection
+For three or more classes, call `score_features(X_train, y_train, X_diag, y_diag)` with every training class represented in the diagnostic split. [OvR](utils/boundary.py) compares each class with its strongest rival. The interface score counts only the two highest logits per sample. The returned scores are `hard_ovr`, `soft_ovr`, `hard_interface` and `soft_interface`.
+
+The [differentiable surrogate](utils/surrogate.py) requires PyTorch (`python -m pip install torch`). For a linear head with a bias, add the penalty to the training loss.
+
+```python
+from utils.surrogate import psieff_surrogate
+
+penalty, per_class = psieff_surrogate(features, head.weight, head.bias)
+loss = classification_loss + strength * penalty
 ```
-
-### Multiclass, acquisition and refitting
-
-```bash
-python run.py multiclass_comparison
-python run.py acquisition --output-dir outputs/selection
-python run.py pilot_refitting --output-dir outputs/selection
-```
-
-The [experiment guide](docs/EXPERIMENTS.md) describes settings, inputs, outputs, and additional entry points.
 
 <a id="results"></a>
-## 📊 Results
+## Results
 
-### Geometry and backbone selection
+In the [paper](BoundaryMass.pdf), stretching features along the boundary normal reduces boundary mass. Tangential stretching preserves it to first order.
 
-| Experiment | Result |
-|---|---|
-| Pushforward law, 74 transformations | 0.38% median relative error |
-| Normal scaling, scale 1 → 2 | −1.54 samples per class |
-| Tangent control, scale 1 → 2 | +0.02 samples per class |
-| Conventional selection → top-2 boundary-mass rule | 0.058 → 0.030 mean regret |
-| Adding boundary mass to conventional + transferability regression | R² 0.734 → 0.749 |
+![Boundary-normal pushforward mechanism](figures/mechanism.png)
+
+On the paper's backbone selection tasks, applying the top-2 rule reduced mean regret from 0.058 to 0.030.
 
 ![Backbone selection](figures/backbone_selection.png)
-
-### Multiclass estimator agreement
-
-40 five-way Tiny-ImageNet tasks, four backbones, and five splits, using shared semantic class identities across backbones.
-
-| Comparison | Spearman ↑ | Pairwise concordance ↑ | Selected-backbone agreement ↑ |
-|---|---:|---:|---:|
-| Hard OvR vs. Hard Interface | 0.872 | 90.0% | 89.5% |
-| Smooth OvR vs. Smooth Interface | 0.868 | 89.7% | 89.5% |
-
-### Label acquisition
-
-40 CIFAR-100 binary tasks, four backbones, and five seeds, initialized with two labels per class. The target is 95% of each task's best full-probe accuracy. Spearman correlation is computed across the 160 task–backbone pairs after averaging the five seeds.
-
-| Policy | Budget ↓ | Spearman ↑ | Regret ↓ |
-|---|---:|---:|---:|
-| Random | 7.05 | 0.779 | 1.08 |
-| Uncertainty | 5.57 | 0.830 | 0.58 |
-| Hybrid | 5.47 | 0.824 | 0.42 |
-
-Budgets and regrets use samples per class. Across five pilot-label draws, the combined boundary-mass policy achieves **91.5–92.0% selected-budget agreement**.
-
-## 🗂️ Project Structure
-
-```text
-boundarymass/
-├── README.md
-├── LICENSE
-├── BoundaryMass.pdf
-├── requirements.txt
-├── requirements-train.txt
-├── environment.yml
-├── demo.py
-├── run.py
-├── extract_features.py
-├── train_cifar100_probe.py
-├── train_imagefolder_probe.py
-├── train_encoder.py
-├── train_end_to_end.py
-├── plot_results.py
-├── experiments/                 # Experiment implementations
-├── utils/                       # Metrics and shared numerical routines
-├── configs/                     # Experiment and model settings
-├── examples/                    # Two-dimensional example
-├── figures/                     # Method and result figures
-└── docs/                        # Data preparation and usage
-```
 
 <a id="citation"></a>
 ## 🎈 Citation
@@ -186,7 +112,7 @@ If you use this work, please cite our NeurIPS 2026 paper:
 }
 ```
 
-## 🌻 Acknowledges
+## Acknowledgments
 
 This work was supported by the National Key R&D Program of China (Grant No. 2025YFF0514701).
 
